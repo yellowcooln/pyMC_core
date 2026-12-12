@@ -217,11 +217,35 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         remaining_ms = (deadline - time.monotonic()) * 1000.0
         return max(0.0, min(delay_ms, remaining_ms))
 
+    def begin_deferred(self) -> bool:
+        """Start a single worker even if the configured USB device is absent.
+
+        Unlike begin(), success means that retry supervision is running. Check
+        get_status()["hardware_ready"] for an acknowledged configuration.
+        """
+        if self._initialized:
+            return True
+        if self._rx_thread and self._rx_thread.is_alive():
+            return False
+        self._stop_event.clear()
+        self._connected_event.clear()
+        self._rx_thread = threading.Thread(
+            target=self._connect_then_receive, daemon=True, name="usb-lora-rx"
+        )
+        self._rx_thread.start()
+        self._initialized = True
+        return True
+
+    def _connect_then_receive(self) -> None:
+        if self._reconnect_serial_sync():
+            self._rx_worker()
+
     def begin(self) -> bool:
         """Initialize USB serial connection and configure the modem radio."""
         if self._initialized:
             return True
 
+        self._stop_event.clear()
         try:
             # dsrdtr=True tells pyserial to leave DTR/DSR alone on open
             # rather than pulsing them. On boards with a CP2102 (Heltec
@@ -255,7 +279,6 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
             self._sample_rf_uptime_sync()
 
             # Start RX background thread
-            self._stop_event.clear()
             self._rx_thread = threading.Thread(
                 target=self._rx_worker, daemon=True, name="usb-lora-rx"
             )
@@ -770,6 +793,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         if self._rx_thread and self._rx_thread.is_alive():
             self._rx_thread.join(timeout=2.0)
 
+        self._connected_event.clear()
         if self._serial and self._serial.is_open:
             self._serial.close()
 
@@ -783,7 +807,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         """Remember stable USB identity so tty renumbering can be followed."""
         real_device = os.path.realpath(device)
         for info in list_ports.comports():
-            if os.path.realpath(info.device) == real_device:
+            if os.path.normcase(os.path.realpath(info.device)) == os.path.normcase(real_device):
                 self._port_identity = (info.vid, info.pid, info.serial_number)
                 return
 
@@ -791,6 +815,19 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         """Resolve the configured modem after USB re-enumeration."""
         if self._port_identity is not None:
             expected_vid, expected_pid, expected_serial = self._port_identity
+            if self.port.upper().startswith("COM"):
+                # COM numbers can be recycled. Never fall back to another unit
+                # at the original number, or follow VID/PID alone to a new port.
+                matches = [
+                    info.device
+                    for info in list_ports.comports()
+                    if (info.vid, info.pid, info.serial_number) == self._port_identity
+                ]
+                if len(matches) != 1 or (
+                    not expected_serial and matches[0].upper() != self.port.upper()
+                ):
+                    raise serial.SerialException("Configured USB modem is absent or ambiguous")
+                return matches[0]
             for info in list_ports.comports():
                 if info.vid != expected_vid or info.pid != expected_pid:
                     continue
@@ -810,7 +847,17 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         handle.dsrdtr = True
         handle.rtscts = False
         handle.open()
-        self._capture_port_identity(device)
+        try:
+            if self._port_identity is not None and self.port.upper().startswith("COM"):
+                # Recheck after opening, before sending any configuration. Windows
+                # may have reassigned the number since the first enumeration.
+                if self._resolve_serial_port().upper() != device.upper():
+                    raise serial.SerialException("USB modem changed during reconnect")
+            else:
+                self._capture_port_identity(device)
+        except Exception:
+            handle.close()
+            raise
         return handle
 
     def _reconnect_serial_sync(self) -> bool:
@@ -837,8 +884,14 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
                 self._serial = self._open_serial_sync()
                 self._rf_serial_reopened()
                 time.sleep(0.3)
+                if self._stop_event.is_set():
+                    self._serial.close()
+                    return False
                 if not self._apply_config_sync():
                     raise RuntimeError("modem did not acknowledge restored configuration")
+                if self._stop_event.is_set():
+                    self._serial.close()
+                    return False
                 self._connected_event.set()
                 logger.info(
                     "USB modem reconnected on %s after %s attempt(s)",
@@ -969,7 +1022,7 @@ class USBLoRaRadio(_RadioBase, FrameRfControls):
         self._serial.timeout = 0.2
         deadline = time.time() + timeout
         try:
-            while time.time() < deadline:
+            while time.time() < deadline and not self._stop_event.is_set():
                 b = self._serial.read(1)
                 if len(b) == 0:
                     continue

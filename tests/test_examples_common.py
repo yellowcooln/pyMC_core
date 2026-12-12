@@ -123,9 +123,12 @@ def _status_radio(radio_class: type[Any], **transport_fields):
 
 
 def test_tcp_status_reports_canonical_modem_driver():
-    status = _status_radio(TCPLoRaRadio, host="modem.local", port=5055).get_status()
+    # The constructor initializes transport state without opening a socket.
+    radio = TCPLoRaRadio(host="modem.local", port=5055)
+    status = radio.get_status()
 
     assert status["driver"] == "modem_tcp"
+    assert status["hardware_ready"] is False
 
 
 def test_usb_status_reports_canonical_modem_driver():

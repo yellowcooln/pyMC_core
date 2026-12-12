@@ -227,6 +227,9 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         if self._initialized:
             return True
 
+        if self._rx_thread and self._rx_thread.is_alive():
+            return False
+        self._stop_event.clear()
         connected = False
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -261,7 +264,6 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         # immediately; otherwise _reconnect_with_backoff drives reconnection
         # so the repeater UI can stay up while the user sets modem_tcp.host
         # via /api/setup_wizard or /api/update_radio_config.
-        self._stop_event.clear()
         self._rx_thread = threading.Thread(target=self._rx_worker, daemon=True, name="tcp-lora-rx")
         self._rx_thread.start()
 
@@ -473,7 +475,9 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             "last_rssi": self.last_rssi,
             "last_snr": self.last_snr,
             "last_signal_rssi": self.last_signal_rssi,
-            "hardware_ready": self._initialized,
+            "hardware_ready": self._initialized
+            and self._sock is not None
+            and not self._rf_reconnecting,
             "driver": "modem_tcp",
             "host": self.host,
             "port": self.port,
@@ -588,6 +592,14 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         self._initialized = False
         self._stop_event.set()
 
+        # Wake a worker waiting for a handshake response, not just a worker
+        # sleeping in the retry backoff. It owns the socket until it exits.
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._rx_thread and self._rx_thread.is_alive():
             self._rx_thread.join(timeout=2.0)
 
@@ -622,7 +634,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         self._sock_write(frame)
 
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while time.time() < deadline and not self._stop_event.is_set():
             resp = self._read_frame_sync(timeout=max(0.1, deadline - time.time()))
             if resp is None:
                 continue
@@ -644,7 +656,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         self._sock_write(frame)
 
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while time.time() < deadline and not self._stop_event.is_set():
             resp = self._read_frame_sync(timeout=max(0.1, deadline - time.time()))
             if resp and resp[0] == CMD_PONG:
                 logger.info("Modem PONG received — alive")
@@ -679,7 +691,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
         # The firmware may emit RX_PACKET broadcasts concurrently; filter by cmd.
         deadline = time.time() + 3.0
-        while time.time() < deadline:
+        while time.time() < deadline and not self._stop_event.is_set():
             resp = self._read_frame_sync(timeout=max(0.1, deadline - time.time()))
             if resp is None:
                 continue
@@ -709,7 +721,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
         """Push one complete CAD configuration before the RX worker handles responses."""
         self._sock_write(build_frame(CMD_SET_CAD_PARAMS, payload))
         deadline = time.time() + 3.0
-        while time.time() < deadline:
+        while time.time() < deadline and not self._stop_event.is_set():
             resp = self._read_frame_sync(timeout=max(0.1, deadline - time.time()))
             if resp is None:
                 continue
@@ -744,7 +756,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             # Look for SYNC byte
             sync_found = False
             deadline = time.time() + timeout
-            while time.time() < deadline:
+            while time.time() < deadline and not self._stop_event.is_set():
                 b = self._sock.recv(1)
                 if not b:
                     return None
@@ -1032,7 +1044,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not await self._rf_wait_clean_async(remaining):
                 return None
-            if self._sock is None:
+            if self._sock is None or self._rf_reconnecting:
                 return None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
