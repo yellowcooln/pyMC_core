@@ -748,48 +748,42 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
 
     def _read_frame_sync(self, timeout: float = 2.0) -> Optional[tuple]:
         """Read one frame synchronously with a single timeout budget."""
-        if self._sock is None:
+        sock = self._sock
+        if sock is None:
             return None
+        deadline = time.monotonic() + timeout
+
+        def read_exact(size: int) -> bytes:
+            # Winsock shutdown from another thread need not wake a timed recv.
+            # Poll for cancellation without discarding a fragmented frame or
+            # giving each piece a new handshake deadline.
+            data = bytearray()
+            while len(data) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop_event.is_set():
+                    raise socket.timeout
+                sock.settimeout(min(remaining, 0.1))
+                try:
+                    chunk = sock.recv(size - len(data))
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise EOFError
+                data.extend(chunk)
+            return bytes(data)
+
         try:
-            self._sock.settimeout(timeout)
-
-            # Look for SYNC byte
-            sync_found = False
-            deadline = time.time() + timeout
-            while time.time() < deadline and not self._stop_event.is_set():
-                b = self._sock.recv(1)
-                if not b:
-                    return None
-                if b[0] == PROTO_SYNC:
-                    sync_found = True
-                    break
-            if not sync_found:
-                return None
-
-            # Header (cmd + len)
-            hdr = b""
-            while len(hdr) < 3:
-                chunk = self._sock.recv(3 - len(hdr))
-                if not chunk:
-                    return None
-                hdr += chunk
-
-            cmd = hdr[0]
-            length = struct.unpack("<H", hdr[1:3])[0]
-
-            payload = b""
-            while len(payload) < length:
-                chunk = self._sock.recv(length - len(payload))
-                if not chunk:
-                    return None
-                payload += chunk
-
-            crc_bytes = b""
-            while len(crc_bytes) < 2:
-                chunk = self._sock.recv(2 - len(crc_bytes))
-                if not chunk:
-                    return None
-                crc_bytes += chunk
+            previous = sock.gettimeout()
+            try:
+                while read_exact(1)[0] != PROTO_SYNC:
+                    pass
+                hdr = read_exact(3)
+                cmd = hdr[0]
+                length = struct.unpack("<H", hdr[1:3])[0]
+                payload = read_exact(length)
+                crc_bytes = read_exact(2)
+            finally:
+                sock.settimeout(previous)
 
             received_crc = struct.unpack("<H", crc_bytes)[0]
             computed_crc = crc16_ccitt(hdr + payload)
@@ -797,7 +791,7 @@ class TCPLoRaRadio(_RadioBase, FrameRfControls):
                 logger.warning(f"CRC mismatch: recv=0x{received_crc:04X} comp=0x{computed_crc:04X}")
                 return None
             return (cmd, payload)
-        except socket.timeout:
+        except (socket.timeout, EOFError):
             return None
         except (OSError, ConnectionError) as e:
             logger.warning(f"Socket read error: {e}")
